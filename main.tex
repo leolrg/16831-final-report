@@ -56,7 +56,7 @@ We make three contributions:
 \begin{enumerate}
 \item \textbf{Distillation recipe:} we distill a VLM keypoint agent into a pretrained VLA by supervising on its executed motor commands, so the deployed policy is a single local network (Section~\ref{sec:method}).
 \item \textbf{Matched-start evaluation:} the student nearly matches its teacher on Lift (97.9\% versus 100\%) while waiting $66\times$ less for actions, but loses more than 40 percentage points on Can, mostly at the grasp, where the teacher relies on information the student cannot see (Sections~\ref{sec:fidelity}--\ref{sec:speed}).
-\item \textbf{Correction study:} with an agent as the expert, DAgger-style relabeling makes the student worse than simply training longer, while fresh demonstrations help most, suggesting that agents should be used as demonstrators rather than as labelers (Section~\ref{sec:correction}).
+\item \textbf{Correction study:} with an agent as the expert, DAgger-style relabeling makes the student worse than simply training longer, while fresh demonstrations help most on the harder Can task, suggesting that agents should be used as demonstrators rather than as labelers (Section~\ref{sec:correction}).
 \end{enumerate}
 
 \begin{figure}[t]
@@ -123,7 +123,7 @@ A demonstration contains eight to nine such decisions on either task, which expa
 The student is $\pi_{0.5}$~\citep{pi05}, a VLA with 3.40 billion parameters, of which we fine-tune 52.15 million, mostly in low-rank adapters.
 We choose it because its pretraining on diverse robot data gives the student general visual and motor priors before it sees a single teacher demonstration.
 Each training example pairs two $224\times224$ images, the robot state, and the instruction $\ell$ with a chunk of subsequent executed commands.
-The student never receives the teacher's phase, its pixel target, or the overhead view.
+The student never receives the teacher's phase or its pixel target, and on both tasks it sees only the front and wrist cameras used by standard robomimic image policies~\citep{robomimic}; the overhead view is an engineered aid of the Can teacher alone.
 At test time it predicts ten commands, executes the first five, and observes again, so the deployed robot needs one local inference call per five control steps and no calls to the hosted model.
 
 \paragraph{Why should this work?}
@@ -161,13 +161,12 @@ For the correction experiments, we start from the three students trained on 40 d
 Each strategy receives its budget of 16 teacher episodes on the reserved placements, followed by 2,048 updates at learning rate $2\times10^{-5}$.
 
 \paragraph{Evaluation.}
-We evaluate on two disjoint sets of held-out placements.
-We first evaluated all students on \emph{Test-128}.
-We then froze all policies and specified \emph{Test-256} before observing any outcome on it, so that no design choice could have been tuned to it; Test-256 is our primary test set.
+We evaluate on placements that never appear in training.
+A \emph{development set} of 128 placements serves for analysis, and a disjoint \emph{test set} of 256 placements, fixed after all policies were frozen, gives all reported evaluation results unless noted otherwise.
 Within a task, every policy starts from the same simulator states, and all students use the same random seed for action sampling.
 We pool the three training seeds of each condition and report paired 95\% intervals from 10,000 bootstrap resamples of placements.
-The \emph{live teacher} runs on the first 32 placements of Test-256 (eight with one robot per request, the rest batched), and a \emph{frozen pretrained} $\pi_{0.5}$, with the same instruction and normalization but no fine-tuning, serves as a zero-shot baseline.
-To measure decision time, we sum the wall time spent on action requests over each attempt, including failures, on eight placements run one robot at a time: hosted calls from launch to response including retries, and local calls after five warm-up queries on one H200.
+The \emph{live teacher} runs on the first 32 test placements, eight of them one robot at a time so that we can time its decisions and the rest in batched requests, and a \emph{frozen pretrained} $\pi_{0.5}$, with the same instruction and normalization but no fine-tuning, serves as a zero-shot baseline.
+To measure decision time on these eight placements, we sum the wall time spent on action requests over each attempt, including failures: hosted calls from launch to response including retries, and local calls after five warm-up queries on one H200.
 
 %==============================================================================
 \section{Results}\label{sec:results}
@@ -188,13 +187,13 @@ Distillation thus preserved nearly all of the teacher's competence on the short 
 
 The skill comes from the teacher's demonstrations, not from pretraining: the frozen pretrained policy succeeded on none of the 256 placements on either task (Table~\ref{tab:data}).
 On Lift, growing the demonstration set from 40 to 112 raised success from 65.0\% to 94.9\%, a paired gain of 29.9 points ($[25.5, 34.5]$).
-On Can, growing it from 40 to 111 added only 7.3 points, from 52.2\% to 59.5\% ($[2.9, 11.8]$), and the gain was inconsistent across training seeds: the three students trained on all demonstrations reached 64.8\%, 69.9\%, and 43.8\%, and the last was 9.8 points \emph{worse} than its 40-demonstration counterpart.
-Test-128 shows the same ordering on both tasks.
+On Can, growing it from 40 to 111 added only 7.3 points, from 52.2\% to 59.5\% ($[2.9, 11.8]$), and the gain varied widely across training seeds, with the three students trained on all demonstrations reaching between 43.8\% and 69.9\%.
+The development set shows the same trends (63.0\% to 96.1\% on Lift and 52.3\% to 59.9\% on Can).
 
 \begin{table}[t]
 \centering
 \caption{\textbf{Demonstrations, not pretraining, supply the skill.}
-Autonomous success on Test-256; each student row pools three training seeds.}
+Autonomous success on the test set; each student row pools three training seeds.}
 \label{tab:data}
 \begin{tabular}{lrr}
 \toprule
@@ -209,7 +208,7 @@ Student, all demonstrations (112 Lift, 111 Can) & 729/768 (94.9\%) & 457/768 (59
 
 \subsection{Where does the Can student fail?}\label{sec:stages}
 One might expect the transport and release stages to explain the Can gap, but the failures say otherwise.
-Of the 311 failed attempts of the Can students trained on all 111 demonstrations, evaluated on Test-256, 215 never raised the can 4\,cm above its initial height, 33 lifted it but never came within 9\,cm (horizontally) of the bin, and only 63 reached the bin but failed to place the can.
+Of the 311 test-set failures of the Can students trained on all 111 demonstrations, 215 never raised the can 4\,cm above its initial height, 33 lifted it but never came within 9\,cm (horizontally) of the bin, and only 63 reached the bin but failed to place the can.
 More than two thirds of the failures therefore happen at the grasp.
 
 \subsection{What does a local policy buy at deployment?}\label{sec:speed}
@@ -247,36 +246,35 @@ The question is what the student retains once the teacher leaves (Table~\ref{tab
 \begin{table}[t]
 \centering
 \caption{\textbf{Relabeling hurts, and on Can full demonstrations help most.}
-Autonomous success (\%) after a budget of 16 teacher episodes and 2,048 further updates, with the teacher switched off.
+Autonomous success (\%) on the test set after a budget of 16 teacher episodes and 2,048 further updates, with the teacher switched off.
 Each entry pools three training seeds; the best entry per column is in bold.}
 \label{tab:update}
-\begin{tabular}{lcccc}
+\begin{tabular}{lcc}
 \toprule
-& \multicolumn{2}{c}{Test-128} & \multicolumn{2}{c}{Test-256} \\
-\cmidrule(lr){2-3}\cmidrule(lr){4-5}
-Training condition & Lift & Can & Lift & Can \\
+Training condition & Lift & Can \\
 \midrule
-Initial student (40 demonstrations) & 63.0 & 52.3 & 65.0 & 52.2 \\
+Initial student (40 demonstrations) & 65.0 & 52.2 \\
 \midrule
-Continued imitation & 59.1 & 53.1 & 65.6 & 52.7 \\
-+ Relabeling (DAgger) & 57.3 & 45.1 & 58.1 & 40.5 \\
-+ Takeover & \textbf{68.0} & 52.1 & \textbf{68.5} & 54.8 \\
-+ Full demonstrations & 66.7 & \textbf{63.8} & 66.5 & \textbf{61.6} \\
+Continued imitation & 65.6 & 52.7 \\
++ Relabeling (DAgger) & 58.1 & 40.5 \\
++ Takeover & \textbf{68.5} & 54.8 \\
++ Full demonstrations & 66.5 & \textbf{61.6} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \emph{Relabeling hurts.}
-On both tasks and both test sets, students updated with DAgger labels perform worse than students that simply trained longer on their original demonstrations: on Test-256, 58.1\% versus 65.6\% on Lift and 40.5\% versus 52.7\% on Can.
-A breakdown of Can failures on Test-128 shows that relabeling mainly added failures before the can was lifted (193 of 384 attempts, compared with 137 for the initial students).
+On both tasks, students updated with DAgger labels perform worse than students that simply trained longer on their original demonstrations: 58.1\% versus 65.6\% on Lift and 40.5\% versus 52.7\% on Can.
+A breakdown of Can failures on the development set shows that relabeling mainly added failures before the can was lifted (193 of 384 attempts, compared with 137 for the initial students).
 
 \emph{Takeover beats relabeling but barely beats more training.}
-On Test-256, takeover exceeds relabeling by 10.4 points on Lift ($[5.3, 15.6]$) and 14.3 on Can ($[9.8, 19.0]$), but its gain over continued imitation is only 2.9 points on Lift ($[0.1, 5.6]$) and 2.1 on Can ($[-2.0, 6.3]$).
+Takeover exceeds relabeling by 10.4 points on Lift ($[5.3, 15.6]$) and 14.3 on Can ($[9.8, 19.0]$), but its gain over continued imitation is only 2.9 points on Lift ($[0.1, 5.6]$) and 2.1 on Can ($[-2.0, 6.3]$).
 Rescuing 18 of 22 failing Can attempts during practice thus taught the students little that they could reproduce alone.
 
 \emph{On Can, full demonstrations are best.}
 Spending the same 16 placements on demonstrations from reset gave 61.6\% on Can, 6.8 points above takeover ($[2.9, 10.7]$) and 8.9 above continued imitation ($[5.6, 12.1]$).
 On Lift, full demonstrations (66.5\%) and takeover (68.5\%) are statistically indistinguishable ($[-2.0, 5.7]$ for the difference).
+The development set supports the same conclusions: relabeling is again the worst strategy on both tasks, and full demonstrations are again the best on Can.
 
 %==============================================================================
 \section{Discussion and Limitations}\label{sec:discussion}
@@ -288,7 +286,7 @@ This matches our intuition from Section~\ref{sec:method}: the Lift teacher sees 
 \paragraph{Why it fell short on Can, and what to try next.}
 We expected Can to transfer as well: its grasp is the same skill, the teacher succeeded on every matched attempt, and the student had 111 demonstrations.
 Instead, the student failed mostly at the grasp, which is precisely where the Can teacher relies on information the student never sees, namely depth from a calibrated overhead camera.
-The wide spread across training seeds on identical data (43.8\% to 69.9\% on Test-256) and the small return from nearly tripling the data suggest that the student lacks information rather than examples.
+The wide spread across training seeds on identical data (43.8\% to 69.9\%) and the small return from nearly tripling the data suggest that the student lacks information rather than examples.
 We did not ablate this factor.
 The direct next steps are to give the student the overhead view, or to remove it from the teacher, and to measure how much of the gap closes.
 
@@ -299,7 +297,7 @@ DAgger treats every label as correct, which holds for an oracle but not for an a
 Our teacher is stochastic: queried twice from the same state, with identical camera images and robot state, it produced the same first action sequence on only 2 of 14 Lift states and 27 of 36 Can states.
 Its labels are also unverified.
 Relabeling records the teacher's answer at every state the student visits, including states from which the teacher itself might fail, whereas full demonstrations and takeovers keep only data from episodes that the teacher completed.
-A follow-up on Test-128 supports this explanation: when we restricted relabeling to the same successful episodes and time steps as takeover, with equal amounts of data, its gap to takeover shrank from 10.7 to 0.8 points on Lift and from 7.0 to 2.1 on Can.
+A follow-up on the development set supports this explanation: when we restricted relabeling to the same successful episodes and time steps as takeover, with equal amounts of data, its gap to takeover shrank from 10.7 to 0.8 points on Lift and from 7.0 to 2.1 on Can.
 A second negative result is that rescuing a practice attempt is not the same as teaching the student to rescue itself, since 18 rescues out of 22 Can failures left the students statistically no better than training longer.
 The practical lesson is to use an agent teacher as a demonstrator rather than as a labeler.
 
@@ -313,7 +311,7 @@ The teacher comparison covers 32 placements per task, and latency depends on our
 %==============================================================================
 We distilled an agentic VLM policy into a local VLA policy.
 On a short task, a few dollars' worth of demonstrations produced a student within 2.1 points of its teacher that waits $66\times$ less for actions; on a multi-stage task, the student kept the speed but lost more than 40 points of success, mostly at the grasp.
-When the student failed, relabeling its states made it worse, and fresh demonstrations helped most.
+When the student failed, relabeling its states made it worse, and fresh demonstrations helped most on Can.
 Three directions follow.
 First, closing the information gap between teacher and student, by sharing views or by restricting the teacher to what the student will see.
 Second, outcome-verified correction, which keeps a teacher's label only when the teacher can actually complete the task from that state.
