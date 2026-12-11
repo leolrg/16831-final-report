@@ -1,0 +1,331 @@
+\documentclass{article}
+\PassOptionsToPackage{numbers,sort&compress}{natbib}
+\PassOptionsToPackage{hidelinks}{hyperref}
+\usepackage[final]{corl_2023}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,booktabs,graphicx,microtype}
+\usepackage{enumitem}
+\setlist[itemize]{leftmargin=1.4em,topsep=2pt,itemsep=1pt,parsep=0pt}
+\setlist[enumerate]{leftmargin=1.6em,topsep=2pt,itemsep=1pt,parsep=0pt}
+\title{Distilling a Vision-Language Robot Agent\\into a Visuomotor Policy}
+\author{Ruogu Li\\Carnegie Mellon University}
+\hypersetup{pdfauthor={Ruogu Li},pdftitle={Distilling a Vision-Language Robot Agent into a Visuomotor Policy},pdfsubject={16-831 Introduction to Robot Learning}}
+\raggedbottom
+\newcommand{\T}{\pi^{\mathrm{T}}}
+\newcommand{\Stu}{\pi^{\mathrm{S}}_{\theta}}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Agentic robot policies built on vision-language models (VLMs) have shown impressive zero-shot manipulation across a wide range of objects and tasks.
+They reason over camera images, decide where to grasp, and re-plan when a grasp slips, all without robot training data.
+Every decision, however, is a call to a large hosted model that takes seconds to answer and costs money, so these agents are slow and expensive to run, even on tasks they have solved many times.
+Can a robot keep an agent's performance without paying this price at every step?
+We present a simple distillation recipe: the VLM agent, which sends motion phases and pixel targets to a calibrated controller, demonstrates the task, and a pretrained vision-language-action policy ($\pi_{0.5}$) learns its executed motor commands from onboard cameras and proprioception alone.
+On robomimic cube lifting, the distilled policy nearly matches its teacher (97.9\% versus 100\% success from identical start states) while waiting $66\times$ less for actions and making no remote calls.
+On the longer can pick-and-place task, it keeps a $13\times$ speedup but reaches only 57.3\% success, with most failures at the grasp.
+To improve a failing student, relabeling its own states with teacher actions (DAgger) does worse than simply training longer, whereas fresh teacher demonstrations work best on the harder can task.
+\end{abstract}
+
+\keywords{Imitation Learning, Policy Distillation, Vision-Language Models, Manipulation}
+
+%==============================================================================
+\section{Introduction}
+%==============================================================================
+Robot policies built around large vision-language models (VLMs) have become remarkably capable.
+Instead of learning actions from demonstrations, these agentic policies use a VLM to look at the scene, decide what to do, and hand each decision to perception and control tools: they mark where to grasp and where to place an object~\citep{moka}, compose spatial constraints for motion planners~\citep{vox,rekep}, and sequence skills to follow open-ended instructions~\citep{saycan,cap}.
+Because they reason over images and language rather than a learned action space, they can manipulate objects and solve tasks they have never seen without a single robot demonstration, and they recover from failure simply by looking again~\citep{inner}.
+They also improve automatically as the underlying VLMs improve.
+
+This generality comes at a steep price at deployment.
+Every decision is a query to a frontier model in a remote data center, which takes seconds to answer, is billed per token, and requires streaming the robot's camera images off-board.
+An episode needs many such decisions, so the robot spends much of its time waiting, and the cost scales with use: the agent pays as much on the thousandth repetition of a task as on the first.
+This makes agentic policies a poor fit for the settings where robots are most valuable, such as repetitive work, fleets of robots, and tasks that demand fast reactions.
+Vision-language-action (VLA) policies have the opposite profile~\citep{rt2,openvla,pi0,pi05}: they map onboard images directly to motor commands at control rate on a local GPU, but every new task requires demonstrations, usually collected by human teleoperation.
+
+The two families are complementary, which suggests a division of labor: let the agent (the \emph{teacher}) demonstrate, and let a VLA (the \emph{student}) learn from it.
+If this works, the agent's intelligence becomes a one-time cost paid during data collection instead of a recurring cost paid at every step.
+Whether it works is far from obvious.
+An agentic policy is not a single network but a closed loop of a VLM, engineered perception such as calibrated cameras and depth, and scripted controllers, and the student has to reproduce that entire loop from its own onboard sensors.
+When the student fails, it is also unclear how the agent should help: interactive imitation learning offers several options~\citep{dagger,hg}, but they assume an expert whose answer at any state is correct, and an agent's answers need not be.
+
+We study this question by distilling a VLM keypoint agent, which picks target points in the camera image and sends them, together with a motion phase such as \emph{approach} or \emph{close}, to a calibrated controller, into $\pi_{0.5}$~\citep{pi05}, an open VLA pretrained on diverse robot data (Figure~\ref{fig:overview}).
+The student learns the agent's executed motor commands from onboard cameras and proprioception alone, so it needs neither the hosted model nor the agent's calibration and controllers.
+We compare teacher and student from identical initial object placements on two robomimic tasks~\citep{robomimic}: \emph{Lift}, a short task that ends when a cube leaves the table, and \emph{Can}, a multi-stage task that continues through transport and release into a bin.
+We make three contributions:
+\begin{enumerate}
+\item \textbf{Distillation recipe:} we distill a VLM keypoint agent into a pretrained VLA by supervising on its executed motor commands, so the deployed policy is a single local network (Section~\ref{sec:method}).
+\item \textbf{Matched-start evaluation:} the student nearly matches its teacher on Lift (97.9\% versus 100\%) while waiting $66\times$ less for actions, but loses more than 40 percentage points on Can, mostly at the grasp, where the teacher relies on information the student cannot see (Sections~\ref{sec:fidelity}--\ref{sec:speed}).
+\item \textbf{Correction study:} with an agent as the expert, DAgger-style relabeling makes the student worse than simply training longer, while fresh demonstrations help most, suggesting that agents should be used as demonstrators rather than as labelers (Sections~\ref{sec:correction}--\ref{sec:matched}).
+\end{enumerate}
+
+\begin{figure}[t]
+\centering\includegraphics[width=.86\linewidth]{figures/deployment.pdf}
+\caption{\textbf{Agent-to-policy distillation.}
+\emph{Top:} the VLM teacher chooses a motion phase and a pixel target (here, \emph{descend} at pixel $(49,103)$ on the can), and a calibrated pose controller turns it into motor commands.
+\emph{Bottom:} the student, $\pi_{0.5}$, is trained on the executed commands and maps the same images and robot state directly to motor commands, with no hosted model, calibration, or motion primitives in the loop.}
+\label{fig:overview}
+\end{figure}
+
+%==============================================================================
+\section{Related Work}
+%==============================================================================
+\paragraph{Agentic manipulation policies.}
+Language models first entered robot control as planners that select skills~\citep{saycan}, write policy code~\citep{cap}, or re-plan from feedback~\citep{inner}, and VLMs extend this to spatial decisions such as 3D value maps~\citep{vox}, keypoint constraints~\citep{rekep}, and points marked on the image~\citep{moka}.
+Our teacher belongs to the last family, and like the others it must query a large model for every decision, which is the recurring cost we aim to remove.
+
+\paragraph{Distilling agents and privileged teachers.}
+Training a fast sensorimotor student to imitate a slower or better-informed teacher is a familiar recipe, used for example to turn a driving policy with privileged access to the scene layout into one that sees only camera images~\citep{lbc}.
+For language and vision-language agents, one line of work distills the agent into a smaller agent: PRISM trains an on-device planner~\citep{prism}, and Guava trains a compact agent that calls the same manipulation tools as its teacher~\citep{guava}.
+In both cases, the student still relies on its teacher's controllers to move the robot.
+Ha et al.~\citep{scaling} distill into a visuomotor policy instead, but their data come from a language model that commands motion planners using privileged simulator state.
+Our teacher acts from camera images, and our student, a pretrained VLA, learns the agent's executed motor commands directly, replacing the hosted model, its calibration, and its motion primitives with one local network.
+
+\paragraph{Interactive imitation learning.}
+A policy trained on demonstrations drifts into states its demonstrations never covered.
+DAgger~\citep{dagger} asks the expert to label the states the learner visits, HG-DAgger~\citep{hg} lets the expert take over when the learner is about to fail, and TILDE~\citep{tilde} combines the two with embodied foundation models as teachers.
+These methods assume an expert that can label any state it is shown; we test what happens to them when the expert is a VLM agent.
+
+%==============================================================================
+\section{Distilling an Agent into a Visuomotor Policy}\label{sec:method}
+%==============================================================================
+\paragraph{Problem statement.}
+Each episode starts from a randomized \emph{placement}, the initial pose of the object, and succeeds if the robot completes the task within a fixed horizon.
+At each control step $t$, the robot observes $o_t=(I^{\mathrm{f}}_t, I^{\mathrm{w}}_t, q_t)$, a front-camera image, a wrist-camera image, and nine arm and gripper measurements, and executes a motor command $a_t\in\mathbb{R}^7$: six normalized end-effector translation and rotation increments and a gripper command.
+A teacher $\T$ produces successful demonstrations $\tau=(o_0,a_0,\dots,o_T)$ and may use inputs beyond $o_t$, internal state, and engineered controllers.
+The student $\Stu$ sees only $o_t$ and a fixed task instruction $\ell$.
+Our goal is a student that, controlling the robot alone, succeeds as often as the teacher while deciding faster and without remote calls.
+
+\paragraph{The teacher: an agentic VLM policy.}
+Our teacher follows the keypoint-agent design of MOKA~\citep{moka}: a VLM makes every visual decision, and engineered tools turn each decision into motion.
+It runs a closed observe--decide--act loop.
+
+\emph{Observe.}
+For each robot, the agent receives a single composite image that shows the current front and wrist views ($224\times224$), overlaid with pixel-coordinate guides, and a text header of proprioceptive readings such as end-effector height, finger gap, offset to the current target, and the most recent gripper commands.
+On Can, the image adds a cropped overhead view, a ring that marks the goal compartment from a calibration image, and the end effector's horizontal distance to that goal.
+
+\emph{Decide.}
+A task prompt defines a small vocabulary of motion phases, with rules of thumb for when to choose each.
+Lift uses \emph{approach}, \emph{descend}, \emph{close}, \emph{raise}, and \emph{retract}; Can uses \emph{hover}, \emph{descend}, \emph{close}, \emph{lift}, \emph{carry}, \emph{lower}, \emph{release}, \emph{retreat}, and \emph{inspect}.
+GPT-6.2-sol~\citep{price}, at low reasoning effort, replies in JSON with the next phase and, when the phase needs one, a pixel target: the center of the cube's top face on Lift, or the center of the can's body on Can, together with whether the can stands upright or lies on its side.
+On Can, it may click in the overhead view instead when the front view is occluded.
+Images from several robots can be tiled into one request, and the reply then contains one decision per robot.
+
+\emph{Act.}
+A deterministic controller turns each decision into motor commands.
+It back-projects the pixel into a 3D target using the camera calibration and an assumed object height, and on Can it refines this target with color and depth near the pixel in the calibrated overhead view.
+The phase then defines a short path of waypoints, such as a fixed height above the target for \emph{approach} or \emph{hover}, a grasp height for \emph{descend}, or a high point above the calibrated goal for \emph{carry}, and a proportional servo with clipped gains drives the end effector along it at 20\,Hz.
+On Lift, the agent commits to 5, 10, or 15 control steps before it observes again; on Can, it observes again once the end effector reaches its last waypoint or a step limit expires.
+In Figure~\ref{fig:overview}, for example, the teacher requested \emph{descend} at pixel $(49,103)$, revised its target at control step 39, and chose \emph{close} at step 95.
+A demonstration contains eight to nine such decisions on either task, which expand into about 44 motor commands on Lift and 213 on Can.
+
+\paragraph{The student: a fine-tuned VLA.}
+The student is $\pi_{0.5}$~\citep{pi05}, a VLA with 3.40 billion parameters, of which we fine-tune 52.15 million, mostly in low-rank adapters.
+We choose it because its pretraining on diverse robot data gives the student general visual and motor priors before it sees a single teacher demonstration.
+Each training example pairs two $224\times224$ images, the robot state, and the instruction $\ell$ with a chunk of subsequent executed commands.
+The student never receives the teacher's phase, its pixel target, or the overhead view.
+At test time it predicts ten commands, executes the first five, and observes again, so the deployed robot needs one local inference call per five control steps and no calls to the hosted model.
+
+\paragraph{Why should this work?}
+On a repeated task, the agent's behavior is largely determined by what its cameras show: where the object sits decides which pixel it picks, and the controller turns that pixel into a predictable motion.
+Learning this mapping from images to commands is exactly what a pretrained VLA is built for, and it is a far narrower problem than the open-ended reasoning the agent was designed for.
+Supervising on executed commands, rather than on the agent's phases and pixels, lets the student absorb the calibration and the controller too, so that nothing but the network is needed at deployment.
+The same argument says where distillation can break: if the teacher's decisions depend on information the student cannot see, such as the overhead depth used on Can, imitation alone cannot recover it.
+
+\paragraph{Correcting the student.}
+A distilled student will still fail on some placements, and teacher time is limited, so the natural next question is how to spend a small budget of additional teacher episodes on it.
+We give each strategy the same budget of 16 placements.
+In the two interactive strategies, the student first makes a \emph{practice attempt} on each placement, that is, its own attempt, run only to collect correction data.
+\begin{itemize}
+\item \textbf{Full demonstration.} The teacher solves the placement from reset, as during initial collection.
+\item \textbf{Relabeling (DAgger).} The student makes a practice attempt alone; we then replay it and, every fifth control step, ask the teacher for up to five commands at the recorded state. This is one round of DAgger~\citep{dagger}.
+\item \textbf{Takeover.} A second prompt turns the same VLM into an observer. At periodic checks (every five steps on Lift; at step 30 and every 15 steps after on Can), it sees the current and earlier frames of the student's practice attempt and decides whether a visible error, such as an empty grasp, a dropped object, or a stalled arm, justifies taking control; it is told to let plausible progress continue and never sees the outcome. Once it intervenes, the teacher controls the rest of the episode, and we keep its commands from interventions that complete the task, as in HG-DAgger~\citep{hg}.
+\end{itemize}
+Each strategy updates the student from its current weights for the same number of steps, drawing about one fifth of its training samples from the new data.
+A \emph{continued imitation} control spends the same updates on the original demonstrations only, separating the value of new data from the value of simply training longer.
+
+%==============================================================================
+\section{Experimental Setup}\label{sec:setup}
+%==============================================================================
+\paragraph{Tasks and demonstrations.}
+We use the Lift and Can tasks from robomimic~\citep{robomimic} with randomized object placements and horizons of 200 and 400 control steps.
+The teacher attempted 128 placements per task and succeeded on all 128 Lift attempts and 127 of 128 Can attempts.
+We reserve the last 16 placements for the correction experiments.
+The first 112 attempts yield 112 Lift and 111 Can demonstrations, from which we form a small set (the first 40) and a large set (all of them).
+Collecting them took 951 and 894 VLM decisions, batched into 133 and 95 requests, which cost \$2.29 and \$1.72 at standard API prices~\citep{price}.
+
+\paragraph{Training.}
+We train a separate student per task, with three training seeds per demonstration set, batch size 12, and peak learning rate $5\times10^{-5}$.
+Within a task, both set sizes receive the same number of updates (8,192 on Lift and 14,048 on Can), and training on the full set takes about 53 minutes on Lift and 90 minutes on Can on one H200 GPU.
+For the correction experiments, we start from the three students trained on 40 demonstrations, because the full-data Lift students are already close to the teacher and leave little room to improve.
+Each strategy receives its budget of 16 teacher episodes on the reserved placements, followed by 2,048 updates at learning rate $2\times10^{-5}$.
+
+\paragraph{Evaluation.}
+We evaluate on two disjoint sets of held-out placements.
+We first evaluated all students on \emph{Test-128}.
+Because some later analyses were designed after seeing those results, we then froze all policies and specified \emph{Test-256} before observing any outcome on it, so that no design choice could have been tuned to it; Test-256 is our primary test set.
+Within a task, every policy starts from the same simulator states, and all students use the same random seed for action sampling.
+We pool the three training seeds of each condition and report paired 95\% intervals from 10,000 bootstrap resamples of placements.
+The \emph{live teacher} runs on the first 32 placements of Test-256 (eight with one robot per request, the rest batched), and a \emph{frozen pretrained} $\pi_{0.5}$, with the same instruction and normalization but no fine-tuning, serves as a zero-shot baseline.
+To measure decision time, we sum the wall time spent on action requests over each attempt, including failures, on eight placements run one robot at a time: hosted calls from launch to response including retries, and local calls after five warm-up queries on one H200.
+
+%==============================================================================
+\section{Results}\label{sec:results}
+%==============================================================================
+\subsection{How much of the teacher's success survives distillation?}\label{sec:fidelity}
+The live teacher succeeded on all 32 matched placements of both tasks (Figure~\ref{fig:outcomes}, left).
+On Lift, the three students trained on 112 demonstrations succeeded on 32, 31, and 31 of the same placements, for 94/96 (97.9\%) pooled, 2.1 percentage points below the teacher (paired 95\% interval $[-5.2, 0.0]$).
+On Can, the three students trained on 111 demonstrations succeeded on 16, 25, and 14, for 55/96 (57.3\%), a gap of 42.7 points ($[31.3, 54.2]$).
+Distillation thus preserved nearly all of the teacher's competence on the short task and lost more than 40 points on the longer one.
+
+\begin{figure}[t]
+\centering\includegraphics[width=.92\linewidth]{figures/outcomes.pdf}
+\caption{\textbf{The student is far faster on both tasks but matches the teacher's success only on Lift.}
+\emph{Left:} success of the live teacher and of the students (three training seeds, pooled) from the same 32 placements per task.
+\emph{Right:} mean time per attempt spent waiting for actions on eight of these placements, one robot at a time.}
+\label{fig:outcomes}
+\end{figure}
+
+The skill comes from the teacher's demonstrations, not from pretraining: the frozen pretrained policy succeeded on none of the 256 placements on either task (Table~\ref{tab:data}).
+On Lift, growing the demonstration set from 40 to 112 raised success from 65.0\% to 94.9\%, a paired gain of 29.9 points ($[25.5, 34.5]$).
+On Can, growing it from 40 to 111 added only 7.3 points, from 52.2\% to 59.5\% ($[2.9, 11.8]$), and the gain was inconsistent across training seeds: the three students trained on all demonstrations reached 64.8\%, 69.9\%, and 43.8\%, and the last was 9.8 points \emph{worse} than its 40-demonstration counterpart.
+Test-128 shows the same ordering on both tasks.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Demonstrations, not pretraining, supply the skill.}
+Autonomous success on Test-256; each student row pools three training seeds.}
+\label{tab:data}
+\begin{tabular}{lrr}
+\toprule
+Policy & Lift & Can \\
+\midrule
+Frozen pretrained $\pi_{0.5}$ & 0/256 \hphantom{0}(0.0\%) & 0/256 \hphantom{0}(0.0\%) \\
+Student, 40 demonstrations & 499/768 (65.0\%) & 401/768 (52.2\%) \\
+Student, all demonstrations (112 Lift, 111 Can) & 729/768 (94.9\%) & 457/768 (59.5\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Where does the Can student fail?}\label{sec:stages}
+One might expect the transport and release stages to explain the Can gap, but the failures say otherwise.
+Of the 311 failed attempts of the Can students trained on all 111 demonstrations, evaluated on Test-256, 215 never raised the can 4\,cm above its initial height, 33 lifted it but never came within 9\,cm (horizontally) of the bin, and only 63 reached the bin but failed to place the can.
+More than two thirds of the failures therefore happen at the grasp.
+
+\subsection{What does a local policy buy at deployment?}\label{sec:speed}
+\begin{table}[t]
+\centering
+\caption{\textbf{Single-robot deployment on the same eight placements per task.}
+Calls and times are means per attempt, including failures, and ms/call is the median.
+Request time counts waiting for actions; loop time adds observation, simulation, and orchestration.}
+\label{tab:speed}
+\begin{tabular}{llrrrrr}
+\toprule
+Task & Policy & Success & Calls & ms/call & Request (s) & Loop (s) \\
+\midrule
+Lift & Teacher & 8/8 & 8.1 & 3,751 & 31.78 & 77.4 \\
+Lift & Student & 8/8 & 9.5 & 51 & 0.48 & 0.9 \\
+\midrule
+Can & Teacher & 8/8 & 8.1 & 3,666 & 42.13 & 94.9 \\
+Can & Student & 4/8 & 64.1 & 49 & 3.20 & 6.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Replacing the agent with the student removes nearly all of the time a robot spends waiting for actions (Table~\ref{tab:speed}).
+Over eight serial attempts, request time fell from 254.2\,s to 3.87\,s on Lift ($65.7\times$) and from 337.0\,s to 25.58\,s on Can ($13.2\times$).
+The two policies make a similar number of calls on Lift, but a teacher call takes about 3.7\,s and a student call about 50\,ms.
+The saving is smaller on Can because the student calls more often: Can attempts are longer and failed attempts run until timeout, so the student made 513 calls over eight Can attempts versus 76 on Lift.
+The teacher also costs 7.7 and 7.4 US cents per attempt at standard API prices, whereas the student makes no remote calls but occupies a local GPU.
+
+\subsection{How should the teacher correct the student?}\label{sec:correction}
+During practice, the teacher reliably rescues failing attempts.
+Of 48 Lift practice attempts (16 placements for each of three students), the students succeeded on 38 alone and on 47 when the teacher could take over.
+On Can, takeover raised practice success from 26 to 44 of 48, rescuing 18 of 22 failures without turning any of the 26 successes into a failure.
+The question is what the student retains once the teacher leaves (Table~\ref{tab:update}).
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Relabeling hurts, and on Can full demonstrations help most.}
+Autonomous success (\%) after a budget of 16 teacher episodes and 2,048 further updates, with the teacher switched off.
+Each entry pools three training seeds; the best entry per column is in bold.}
+\label{tab:update}
+\begin{tabular}{lcccc}
+\toprule
+& \multicolumn{2}{c}{Test-128} & \multicolumn{2}{c}{Test-256} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Training condition & Lift & Can & Lift & Can \\
+\midrule
+Initial student (40 demonstrations) & 63.0 & 52.3 & 65.0 & 52.2 \\
+\midrule
+Continued imitation & 59.1 & 53.1 & 65.6 & 52.7 \\
++ Relabeling (DAgger) & 57.3 & 45.1 & 58.1 & 40.5 \\
++ Takeover & \textbf{68.0} & 52.1 & \textbf{68.5} & 54.8 \\
++ Full demonstrations & 66.7 & \textbf{63.8} & 66.5 & \textbf{61.6} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{Relabeling hurts.}
+On both tasks and both test sets, students updated with DAgger labels perform worse than students that simply trained longer on their original demonstrations: on Test-256, 58.1\% versus 65.6\% on Lift and 40.5\% versus 52.7\% on Can.
+In an exploratory breakdown of Can failures on Test-128, relabeling mainly added failures before the can was lifted (193 of 384 attempts, compared with 137 for the initial students).
+
+\emph{Takeover beats relabeling but barely beats more training.}
+On Test-256, takeover exceeds relabeling by 10.4 points on Lift ($[5.3, 15.6]$) and 14.3 on Can ($[9.8, 19.0]$), but its gain over continued imitation is only 2.9 points on Lift ($[0.1, 5.6]$) and 2.1 on Can ($[-2.0, 6.3]$).
+Rescuing 18 of 22 failing Can attempts during practice thus taught the students little that they could reproduce alone.
+
+\emph{On Can, full demonstrations are best.}
+Spending the same 16 placements on demonstrations from reset gave 61.6\% on Can, 6.8 points above takeover ($[2.9, 10.7]$) and 8.9 above continued imitation ($[5.6, 12.1]$).
+On Lift, full demonstrations (66.5\%) and takeover (68.5\%) are statistically indistinguishable ($[-2.0, 5.7]$ for the difference).
+
+\subsection{Is the takeover advantage about recoveries?}\label{sec:matched}
+Relabeling and takeover differ in more than whether the teacher executes its own actions.
+Relabeling labels every fifth step of every practice attempt, including attempts that would have succeeded and states long before any failure, and produced 795 training samples on Lift and 3,039 on Can.
+Takeover keeps only interventions that succeeded and produced 116 and 1,115.
+To separate these differences from the act of executing a recovery, we ran a follow-up, designed after seeing these results, in which both strategies draw training samples only from the successful takeover episodes, only from the same time steps after the intervention, in equal numbers, and with the same training schedule.
+Under this matching, the takeover advantage on Test-128 fell from 10.7 to 0.8 points on Lift ($[-2.9, 4.4]$) and from 7.0 to 2.1 on Can ($[-3.1, 7.6]$).
+This suggests that the gap in Table~\ref{tab:update} comes mainly from \emph{which} states each strategy records, rather than from executing a recovery as such.
+
+%==============================================================================
+\section{Discussion and Limitations}\label{sec:discussion}
+%==============================================================================
+\paragraph{Why distillation worked on Lift.}
+On Lift, about a hundred demonstrations costing \$2.29 turned a pretrained VLA that never succeeded into one within 2.1 points of its teacher, with a $66\times$ shorter wait for actions.
+This matches our intuition from Section~\ref{sec:method}: the Lift teacher sees exactly the two views the student sees, and a demonstration lasts only about 44 commands, so the teacher's behavior is a learnable function of the student's own observations.
+
+\paragraph{Why it fell short on Can, and what to try next.}
+We expected Can to transfer as well: its grasp is the same skill, the teacher succeeded on every matched attempt, and the student had 111 demonstrations.
+Instead, the student failed mostly at the grasp, which is precisely where the Can teacher relies on information the student never sees, namely depth from a calibrated overhead camera.
+The wide spread across training seeds on identical data (43.8\% to 69.9\% on Test-256) and the small return from nearly tripling the data suggest that the student lacks information rather than examples.
+We did not ablate this factor.
+The direct next steps are to give the student the overhead view, or to remove it from the teacher, and to measure how much of the gap closes.
+
+\paragraph{Negative results: an agent is not an oracle.}
+We expected relabeling to help, since DAgger is the standard remedy for a student that drifts off its demonstrations~\citep{dagger}.
+It made both students worse.
+DAgger treats every label as correct, which holds for an oracle but not for an agent: our teacher is stochastic.
+In the matched follow-up, the relabeling and takeover branches queried the teacher independently at the same intervention state, with identical camera images and robot state, and the two queries produced the same first action sequence on only 2 of 14 Lift interventions and 27 of 36 Can interventions.
+Full demonstrations and takeovers keep only data that ended in success, whereas relabeling keeps every label, including those at states from which the teacher itself may fail.
+The matched follow-up is consistent with this view: once relabels were restricted to the episodes and time steps of successful takeovers, they matched takeover.
+A second negative result is that rescuing a practice attempt is not the same as teaching the student to rescue itself, since 18 rescues out of 22 Can failures left the students statistically no better than training longer.
+The practical lesson is to use an agent teacher as a demonstrator rather than as a labeler.
+
+\paragraph{Limitations.}
+We study two simulated tasks, one teacher, and one student architecture, with a separate student per task.
+The three training seeds in each condition share one demonstration set, so our intervals do not capture variation across independently collected demonstrations.
+The teacher comparison covers 32 placements per task, latency depends on our network and model service, and the matched follow-up was designed after seeing the results and changes several factors at once.
+
+%==============================================================================
+\section{Conclusion and Future Directions}
+%==============================================================================
+We distilled an agentic VLM policy into a local VLA policy.
+On a short task, a few dollars' worth of demonstrations produced a student within 2.1 points of its teacher that waits $66\times$ less for actions; on a multi-stage task, the student kept the speed but lost more than 40 points of success, mostly at the grasp.
+When the student failed, relabeling its states made it worse, and fresh demonstrations helped most.
+Three directions follow.
+First, closing the information gap between teacher and student, by sharing views or by restricting the teacher to what the student will see.
+Second, outcome-verified correction, which keeps a teacher's label only when the teacher can actually complete the task from that state.
+Third, distilling one student across many tasks, so that a single VLA inherits the breadth that makes agentic policies attractive, and testing the recipe on physical robots.
+
+\input{references}
+
+\end{document}
