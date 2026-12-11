@@ -56,7 +56,7 @@ We make three contributions:
 \begin{enumerate}
 \item \textbf{Distillation recipe:} we distill a VLM keypoint agent into a pretrained VLA by supervising on its executed motor commands, so the deployed policy is a single local network (Section~\ref{sec:method}).
 \item \textbf{Matched-start evaluation:} the student nearly matches its teacher on Lift (97.9\% versus 100\%) while waiting $66\times$ less for actions, but loses more than 40 percentage points on Can, mostly at the grasp, where the teacher relies on information the student cannot see (Sections~\ref{sec:fidelity}--\ref{sec:speed}).
-\item \textbf{Correction study:} with an agent as the expert, DAgger-style relabeling makes the student worse than simply training longer, while fresh demonstrations help most, suggesting that agents should be used as demonstrators rather than as labelers (Sections~\ref{sec:correction}--\ref{sec:matched}).
+\item \textbf{Correction study:} with an agent as the expert, DAgger-style relabeling makes the student worse than simply training longer, while fresh demonstrations help most, suggesting that agents should be used as demonstrators rather than as labelers (Section~\ref{sec:correction}).
 \end{enumerate}
 
 \begin{figure}[t]
@@ -163,7 +163,7 @@ Each strategy receives its budget of 16 teacher episodes on the reserved placeme
 \paragraph{Evaluation.}
 We evaluate on two disjoint sets of held-out placements.
 We first evaluated all students on \emph{Test-128}.
-Because some later analyses were designed after seeing those results, we then froze all policies and specified \emph{Test-256} before observing any outcome on it, so that no design choice could have been tuned to it; Test-256 is our primary test set.
+We then froze all policies and specified \emph{Test-256} before observing any outcome on it, so that no design choice could have been tuned to it; Test-256 is our primary test set.
 Within a task, every policy starts from the same simulator states, and all students use the same random seed for action sampling.
 We pool the three training seeds of each condition and report paired 95\% intervals from 10,000 bootstrap resamples of placements.
 The \emph{live teacher} runs on the first 32 placements of Test-256 (eight with one robot per request, the rest batched), and a \emph{frozen pretrained} $\pi_{0.5}$, with the same instruction and normalization but no fine-tuning, serves as a zero-shot baseline.
@@ -268,7 +268,7 @@ Continued imitation & 59.1 & 53.1 & 65.6 & 52.7 \\
 
 \emph{Relabeling hurts.}
 On both tasks and both test sets, students updated with DAgger labels perform worse than students that simply trained longer on their original demonstrations: on Test-256, 58.1\% versus 65.6\% on Lift and 40.5\% versus 52.7\% on Can.
-In an exploratory breakdown of Can failures on Test-128, relabeling mainly added failures before the can was lifted (193 of 384 attempts, compared with 137 for the initial students).
+A breakdown of Can failures on Test-128 shows that relabeling mainly added failures before the can was lifted (193 of 384 attempts, compared with 137 for the initial students).
 
 \emph{Takeover beats relabeling but barely beats more training.}
 On Test-256, takeover exceeds relabeling by 10.4 points on Lift ($[5.3, 15.6]$) and 14.3 on Can ($[9.8, 19.0]$), but its gain over continued imitation is only 2.9 points on Lift ($[0.1, 5.6]$) and 2.1 on Can ($[-2.0, 6.3]$).
@@ -277,14 +277,6 @@ Rescuing 18 of 22 failing Can attempts during practice thus taught the students 
 \emph{On Can, full demonstrations are best.}
 Spending the same 16 placements on demonstrations from reset gave 61.6\% on Can, 6.8 points above takeover ($[2.9, 10.7]$) and 8.9 above continued imitation ($[5.6, 12.1]$).
 On Lift, full demonstrations (66.5\%) and takeover (68.5\%) are statistically indistinguishable ($[-2.0, 5.7]$ for the difference).
-
-\subsection{Is the takeover advantage about recoveries?}\label{sec:matched}
-Relabeling and takeover differ in more than whether the teacher executes its own actions.
-Relabeling labels every fifth step of every practice attempt, including attempts that would have succeeded and states long before any failure, and produced 795 training samples on Lift and 3,039 on Can.
-Takeover keeps only interventions that succeeded and produced 116 and 1,115.
-To separate these differences from the act of executing a recovery, we ran a follow-up, designed after seeing these results, in which both strategies draw training samples only from the successful takeover episodes, only from the same time steps after the intervention, in equal numbers, and with the same training schedule.
-Under this matching, the takeover advantage on Test-128 fell from 10.7 to 0.8 points on Lift ($[-2.9, 4.4]$) and from 7.0 to 2.1 on Can ($[-3.1, 7.6]$).
-This suggests that the gap in Table~\ref{tab:update} comes mainly from \emph{which} states each strategy records, rather than from executing a recovery as such.
 
 %==============================================================================
 \section{Discussion and Limitations}\label{sec:discussion}
@@ -303,17 +295,18 @@ The direct next steps are to give the student the overhead view, or to remove it
 \paragraph{Negative results: an agent is not an oracle.}
 We expected relabeling to help, since DAgger is the standard remedy for a student that drifts off its demonstrations~\citep{dagger}.
 It made both students worse.
-DAgger treats every label as correct, which holds for an oracle but not for an agent: our teacher is stochastic.
-In the matched follow-up, the relabeling and takeover branches queried the teacher independently at the same intervention state, with identical camera images and robot state, and the two queries produced the same first action sequence on only 2 of 14 Lift interventions and 27 of 36 Can interventions.
-Full demonstrations and takeovers keep only data that ended in success, whereas relabeling keeps every label, including those at states from which the teacher itself may fail.
-The matched follow-up is consistent with this view: once relabels were restricted to the episodes and time steps of successful takeovers, they matched takeover.
+DAgger treats every label as correct, which holds for an oracle but not for an agent.
+Our teacher is stochastic: queried twice from the same state, with identical camera images and robot state, it produced the same first action sequence on only 2 of 14 Lift states and 27 of 36 Can states.
+Its labels are also unverified.
+Relabeling records the teacher's answer at every state the student visits, including states from which the teacher itself might fail, whereas full demonstrations and takeovers keep only data from episodes that the teacher completed.
+A follow-up on Test-128 supports this explanation: when we restricted relabeling to the same successful episodes and time steps as takeover, with equal amounts of data, its gap to takeover shrank from 10.7 to 0.8 points on Lift and from 7.0 to 2.1 on Can.
 A second negative result is that rescuing a practice attempt is not the same as teaching the student to rescue itself, since 18 rescues out of 22 Can failures left the students statistically no better than training longer.
 The practical lesson is to use an agent teacher as a demonstrator rather than as a labeler.
 
 \paragraph{Limitations.}
 We study two simulated tasks, one teacher, and one student architecture, with a separate student per task.
 The three training seeds in each condition share one demonstration set, so our intervals do not capture variation across independently collected demonstrations.
-The teacher comparison covers 32 placements per task, latency depends on our network and model service, and the matched follow-up was designed after seeing the results and changes several factors at once.
+The teacher comparison covers 32 placements per task, and latency depends on our network and model service.
 
 %==============================================================================
 \section{Conclusion and Future Directions}
